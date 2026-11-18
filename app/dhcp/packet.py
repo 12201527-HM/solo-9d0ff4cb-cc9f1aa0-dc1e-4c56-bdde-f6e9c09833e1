@@ -29,6 +29,8 @@ OPTION_SUBNET_MASK = 1
 OPTION_ROUTER = 3
 OPTION_DNS = 6
 OPTION_HOSTNAME = 12
+OPTION_VENDOR_CLASS = 60
+OPTION_BOOTFILE = 67
 OPTION_BROADCAST = 28
 OPTION_REQUESTED_IP = 50
 OPTION_LEASE_TIME = 51
@@ -39,7 +41,12 @@ OPTION_MESSAGE = 56
 OPTION_RENEWAL_TIME = 58
 OPTION_REBINDING_TIME = 59
 OPTION_CLIENT_ID = 61
+OPTION_USER_CLASS = 77
 OPTION_RELAY_AGENT = 82
+
+# Marker carried (in option 77 User Class or option 60 Vendor Class Identifier)
+# by diskless devices that want an HTTP boot file. Matched as an ASCII token.
+HTTPCLIENT_MARKER = "HTTPClient"
 
 MAGIC_COOKIE = b"\x63\x82\x53\x63"
 HEADER_LEN = 236
@@ -123,6 +130,20 @@ class DhcpPacket:
         return self.option(OPTION_CLIENT_ID)
 
     @property
+    def wants_http_boot(self) -> bool:
+        """True when the device identifies itself with the HTTPClient marker.
+
+        Checked in the User Class (77) and Vendor Class Identifier (60)
+        options; the marker is searched as a token, so e.g.
+        ``PXEClient:HTTPClient`` still matches.
+        """
+        for code in (OPTION_USER_CLASS, OPTION_VENDOR_CLASS):
+            for value in self.options.get(code, ()):
+                if HTTPCLIENT_MARKER.encode("ascii") in value:
+                    return True
+        return False
+
+    @property
     def broadcast_requested(self) -> bool:
         return bool(self.flags & 0x8000)
 
@@ -180,7 +201,8 @@ def _render_option(code: int, value: bytes) -> object:
             return struct.unpack("!I", value)[0]
     if code == OPTION_MESSAGE_TYPE and len(value) == 1:
         return MESSAGE_TYPE_NAMES.get(value[0], value[0])
-    if code in (OPTION_HOSTNAME, OPTION_MESSAGE):
+    if code in (OPTION_HOSTNAME, OPTION_MESSAGE, OPTION_VENDOR_CLASS,
+                OPTION_BOOTFILE, OPTION_USER_CLASS):
         return value.decode("utf-8", errors="replace")
     return value.hex()
 
@@ -334,6 +356,7 @@ def build_reply(
     dns: Iterable[ipaddress.IPv4Address] = (),
     broadcast: ipaddress.IPv4Address | None = None,
     message: str | None = None,
+    bootfile_url: str | None = None,
 ) -> bytes:
     options: dict[int, bytes | Iterable[bytes]] = {
         OPTION_SERVER_ID: server_id.packed,
@@ -353,6 +376,10 @@ def build_reply(
         options[OPTION_BROADCAST] = broadcast.packed
     if message:
         options[OPTION_MESSAGE] = message.encode("utf-8")[:255]
+    if bootfile_url:
+        # Option 67 (Bootfile Name) carries at most 255 bytes; the caller is
+        # expected to keep the version path short, but guard regardless.
+        options[OPTION_BOOTFILE] = bootfile_url.encode("utf-8")[:255]
     return build_packet(
         op=BOOTREPLY,
         xid=request.xid,

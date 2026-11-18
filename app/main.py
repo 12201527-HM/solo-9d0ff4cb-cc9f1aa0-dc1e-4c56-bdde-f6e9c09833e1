@@ -1,4 +1,4 @@
-"""FastAPI app: web UI, lease/event API, and a real-UDP test console."""
+"""FastAPI app: web UI, lease/event API, HTTP boot publishing and a UDP console."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import logging
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, field_validator
@@ -22,12 +22,14 @@ from .dhcp.packet import (
     OPTION_HOSTNAME,
     OPTION_REQUESTED_IP,
     OPTION_SERVER_ID,
+    OPTION_USER_CLASS,
+    HTTPCLIENT_MARKER,
     PacketError,
     build_packet,
     parse_packet,
 )
 from .dhcp.server import DhcpService, UdpDhcpServer
-from .dhcp.store import LeaseStore
+from .dhcp.store import LeaseStore, ReferencedBootVersion
 
 log = logging.getLogger("dhcp.web")
 
@@ -68,6 +70,9 @@ class SimRequest(BaseModel):
     ciaddr: str | None = None
     server_id: str | None = None
     use_client_id: bool = True
+    # When set, option 77 (User Class) carries the HTTPClient marker, exactly
+    # like a diskless device asking for an HTTP boot file.
+    http_client: bool = False
     xid: int | None = Field(default=None, ge=1, le=0xFFFFFFFF)
     target: Literal["loopback", "custom"] = "loopback"
     target_host: str | None = Field(default=None, max_length=255)
@@ -114,6 +119,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         )
         store = LeaseStore(settings)
+        # Every durable lease change (release, expiry purge, rebind) may make a
+        # tombstoned boot version unreferenced; unlink its blob post-commit.
+        store.add_post_commit_hook(store.sweep_boot_gc)
         service = DhcpService(settings, store)
         notifier = _Notifier()
         udp = UdpDhcpServer(service, on_change=notifier.bump)
@@ -144,6 +152,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if "store" not in state:
             raise HTTPException(status_code=503, detail="server is starting")
         return state["settings"], state["store"], state["service"], state["notifier"]
+
+    def boot_notifier() -> None:
+        notifier: _Notifier = state["notifier"]  # type: ignore[assignment]
+        notifier.bump()
 
     @app.get("/api/health")
     async def health():
@@ -177,11 +189,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "udp_port": udp_server.port,
                 "relay_port": settings_obj.relay_port,
                 "failure_injection": settings_obj.allow_failure_injection,
+                "boot_base_url": settings_obj.boot_base_url,
+                "boot_max_bytes": settings_obj.boot_max_bytes,
             },
             "pool": [str(ip) for ip in settings_obj.pool_ips()],
             "stats": store.stats(),
             "leases": store.list_leases(),
             "events": store.list_events(60),
+            "boot": store.list_boot_versions(),
             "sim_target": {
                 "host": settings_obj.sim_target_host,
                 "port": settings_obj.sim_target_port,
@@ -217,6 +232,121 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store.inject_next_commit_failure(count)
         return {"injected": count}
 
+    @app.post("/api/drill/inject-boot-publish-failure")
+    async def inject_boot_publish_failure(count: int = Query(default=1, ge=1, le=10)):
+        settings_obj, store, _service, _notifier = deps()
+        if not settings_obj.allow_failure_injection:
+            raise HTTPException(
+                status_code=403,
+                detail="failure injection disabled; start with "
+                "DHCP_ALLOW_FAILURE_INJECTION=1 to enable this drill",
+            )
+        store.inject_next_boot_commit_failure(count)
+        return {"injected": count}
+
+    # -- HTTP boot-file publishing ----------------------------------------
+
+    @app.get("/api/boot/versions")
+    async def boot_versions():
+        _settings, store, _service, _notifier = deps()
+        return store.list_boot_versions()
+
+    @app.get("/api/boot/versions/{version_id}")
+    async def boot_version_meta(version_id: str):
+        _settings, store, _service, _notifier = deps()
+        version = store.get_boot_version(version_id)
+        if version is None:
+            raise HTTPException(status_code=404, detail="boot version not found")
+        return version
+
+    @app.post("/api/boot/versions")
+    async def publish_boot_version(
+        filename: str = Form(...),
+        activate: bool = Form(False),
+        payload: UploadFile = File(...),
+    ):
+        settings_obj, store, _service, _notifier = deps()
+        raw_name = (filename or payload.filename or "").strip()
+        if not raw_name:
+            raise HTTPException(status_code=422, detail="filename is required")
+        data = await payload.read(settings_obj.boot_max_bytes + 1)
+        if len(data) > settings_obj.boot_max_bytes:
+            raise HTTPException(
+                status_code=413,
+                detail=f"file exceeds {settings_obj.boot_max_bytes} byte limit",
+            )
+        if not data:
+            raise HTTPException(status_code=422, detail="uploaded file is empty")
+        try:
+            version = store.publish_boot_version(raw_name, data)
+            if activate:
+                version = store.activate_boot_version(version["version_id"])
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except OSError as exc:
+            # Commit failure (including the drill injection): the old version
+            # stays active and no half-written file is ever reachable.
+            log.exception("boot publish failed")
+            raise HTTPException(
+                status_code=500,
+                detail=f"publish failed, previous version kept: {exc}",
+            ) from exc
+        boot_notifier()
+        return version
+
+    @app.post("/api/boot/versions/{version_id}/activate")
+    async def activate_boot_version(version_id: str):
+        _settings, store, _service, _notifier = deps()
+        try:
+            version = store.activate_boot_version(version_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="boot version not found") from exc
+        boot_notifier()
+        return version
+
+    @app.delete("/api/boot/versions/{version_id}")
+    async def delete_boot_version(version_id: str):
+        _settings, store, _service, _notifier = deps()
+        try:
+            result = store.delete_boot_version(version_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="boot version not found") from exc
+        except ReferencedBootVersion as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        boot_notifier()
+        return result
+
+    @app.api_route(
+        "/boot/v/{version_id}", methods=["GET", "HEAD"], include_in_schema=False
+    )
+    async def download_boot_file(version_id: str, request: Request):
+        settings_obj, store, _service, _notifier = deps()
+        # Only metadata-known versions are served: a stale or partial blob on
+        # disk can never be downloaded through this URL.
+        version = store.get_boot_version(version_id)
+        if version is None:
+            raise HTTPException(status_code=404, detail="boot version not found")
+        path = store._blob_path(version_id)  # noqa: SLF001 - same-package path rule
+        if not path.is_file():
+            log.error("boot blob missing on disk for published version %s", version_id)
+            raise HTTPException(status_code=410, detail="boot file is missing on disk")
+        # FileResponse opens the immutable blob itself; concurrent publish or
+        # GC operations never modify this path (deletion is gated on refs).
+        return FileResponse(
+            path,
+            media_type="application/octet-stream",
+            filename=version["filename"],
+            headers={
+                "Content-Length": str(version["size"]),
+                "ETag": f'"{version["sha256"]}"',
+                "Cache-Control": "immutable, max-age=31536000",
+                "X-Boot-Version-Id": version_id,
+                "X-Sha256": version["sha256"],
+            },
+        )
+
     @app.post("/api/simulate", response_model=SimResponse)
     async def simulate(body: SimRequest):
         settings_obj, store, _service, notifier = deps()
@@ -233,6 +363,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             options[OPTION_CLIENT_ID] = b"\x01" + mac_bytes
         if body.hostname:
             options[OPTION_HOSTNAME] = body.hostname.encode("utf-8")
+        if body.http_client:
+            options[OPTION_USER_CLASS] = HTTPCLIENT_MARKER.encode("ascii")
         if requested is not None:
             options[OPTION_REQUESTED_IP] = requested.packed
         if server_id is not None:

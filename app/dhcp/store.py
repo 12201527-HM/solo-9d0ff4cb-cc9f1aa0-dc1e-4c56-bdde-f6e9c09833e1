@@ -5,13 +5,23 @@ transaction, so a concurrent handler can never observe the same free address
 twice. A lease row is committed (with `synchronous=FULL`) before the caller is
 allowed to emit an OFFER or ACK. Offers and bound leases are both persisted,
 which is what makes offer validity and confirmed leases survive a restart.
+
+The same database also owns HTTP boot-file metadata. Each boot version is an
+immutable, content-addressed blob on disk plus a `boot_versions` row. A lease
+pins (`leases.boot_version_id`) the version that was current when the
+reservation was created, so switching the active version never changes what an
+outstanding reservation downloads. Version deletion is two-phase: a tombstone
+in `boot_gc` is only followed by an unlink once no unexpired lease references
+the version.
 """
 
 from __future__ import annotations
 
 import fcntl
+import hashlib
 import ipaddress
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -54,7 +64,20 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_at ON events(at);
+CREATE TABLE IF NOT EXISTS boot_versions (
+    version_id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    created_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS boot_gc (
+    version_id TEXT PRIMARY KEY,
+    filename TEXT NOT NULL,
+    enqueued_at REAL NOT NULL
+);
 """
+META_CURRENT_BOOT = "current_boot_version"
 
 
 @dataclass(frozen=True)
@@ -68,6 +91,7 @@ class Lease:
     created_at: float
     updated_at: float
     expires_at: float
+    boot_version_id: str | None = None
 
     def as_dict(self, now: float) -> dict:
         return {
@@ -81,11 +105,24 @@ class Lease:
             "updated_at": iso(self.updated_at),
             "expires_at": iso(self.expires_at),
             "remaining_seconds": max(0, int(self.expires_at - now + 0.999)),
+            "boot_version_id": self.boot_version_id,
         }
 
 
 def iso(timestamp: float) -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(timestamp))
+
+
+class ReferencedBootVersion(Exception):
+    """Raised when a boot version still backs an unexpired reservation/lease."""
+
+    def __init__(self, version_id: str, references: int) -> None:
+        super().__init__(
+            f"boot version {version_id} is still referenced by {references} "
+            "active lease(s); release them or wait for expiry"
+        )
+        self.version_id = version_id
+        self.references = references
 
 
 @dataclass(frozen=True)
@@ -94,6 +131,7 @@ class OfferResult:
     ip: str | None = None
     reused: bool = False
     reason: str | None = None
+    boot_version_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -101,6 +139,7 @@ class RequestResult:
     kind: str  # "ack" | "nak" | "ignore"
     ip: str | None = None
     reason: str | None = None
+    boot_version_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -138,18 +177,27 @@ class LeaseStore:
         self._event_writes = 0
         self._closed = False
         self._lock_file = None
-        # Drill-only switch; see inject_next_commit_failure().
+        # Callbacks run after a write transaction has durably committed
+        # (used to unlink boot-file blobs outside the SQLite transaction).
+        self._post_commit_hooks: list[Callable[[], None]] = []
+        # Marks the transaction on this thread as a boot-version operation.
+        self._boot_tx_local = threading.local()
+        # Drill-only switches; see inject_next_commit_failure().
         self._commit_failures_left = 0
+        self._boot_commit_failures_left = 0
 
         path = Path(settings.db_path)
         if path.parent and str(path.parent) not in ("", "."):
             path.parent.mkdir(parents=True, exist_ok=True)
         self.db_path = str(path)
+        self.boot_dir = settings.boot_directory
+        self.boot_dir.mkdir(parents=True, exist_ok=True)
 
         if acquire_process_lock:
             self._acquire_process_lock()
         try:
             self._initialize_schema()
+            self._reconcile_boot_blobs()
         except BaseException:
             self.close()
             raise
@@ -205,6 +253,15 @@ class LeaseStore:
             try:
                 conn.execute("PRAGMA journal_mode = WAL")
                 conn.executescript(SCHEMA)
+                # Migration for databases created before HTTP boot support.
+                columns = {
+                    row["name"]
+                    for row in conn.execute("PRAGMA table_info(leases)").fetchall()
+                }
+                if "boot_version_id" not in columns:
+                    conn.execute(
+                        "ALTER TABLE leases ADD COLUMN boot_version_id TEXT"
+                    )
                 fingerprint = _fingerprint(self.settings)
                 row = conn.execute(
                     "SELECT value FROM meta WHERE key = 'pool_fingerprint'"
@@ -243,25 +300,64 @@ class LeaseStore:
         with self._lock:
             self._commit_failures_left = max(0, int(count))
 
+    def inject_next_boot_commit_failure(self, count: int = 1) -> None:
+        """Drill hook: make the next `count` boot-version commits fail.
+
+        A failed publish must leave the previously active version untouched
+        and must never expose a half-written file.
+        """
+        with self._lock:
+            self._boot_commit_failures_left = max(0, int(count))
+
+    def add_post_commit_hook(self, hook: Callable[[], None]) -> None:
+        """Register a callable invoked after each durable write commit."""
+        self._post_commit_hooks.append(hook)
+
     def _commit(self, conn: sqlite3.Connection) -> None:
         with self._lock:
             if self._commit_failures_left > 0:
                 self._commit_failures_left -= 1
                 raise OSError("injected commit failure (drill)")
+            is_boot_tx = getattr(self._boot_tx_local, "active", False)
+            if is_boot_tx and self._boot_commit_failures_left > 0:
+                self._boot_commit_failures_left -= 1
+                raise OSError("injected boot publish failure (drill)")
         conn.execute("COMMIT")
 
     @contextmanager
+    def _boot_transaction(self) -> Iterator[sqlite3.Connection]:
+        """Write transaction tagged as a boot-version operation.
+
+        Only tagged transactions consume the boot-publish failure injection,
+        so an unrelated DHCP packet racing a drill cannot spend the injection.
+        """
+        previous = getattr(self._boot_tx_local, "active", False)
+        self._boot_tx_local.active = True
+        try:
+            with self._transaction() as conn:
+                yield conn
+        finally:
+            self._boot_tx_local.active = previous
+
+    @contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
-        """One serialized write transaction. Commit happens before returning."""
+        """One serialized write transaction. Commit happens before returning.
+
+        Post-commit hooks run after the durable COMMIT and after the store lock
+        is released; a hook failure is swallowed (and logged by the hook) so it
+        can never make a successfully committed lease appear failed.
+        """
         with self._lock:
             if self._closed:
                 raise RuntimeError("lease store is closed")
             conn = self._connect()
+            committed = False
             try:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     yield conn
                     self._commit(conn)
+                    committed = True
                 except BaseException:
                     try:
                         conn.execute("ROLLBACK")
@@ -270,6 +366,14 @@ class LeaseStore:
                     raise
             finally:
                 conn.close()
+            if committed:
+                for hook in list(self._post_commit_hooks):
+                    try:
+                        hook()
+                    except Exception:  # pragma: no cover - defensive logging
+                        logging.getLogger("dhcp.store").exception(
+                            "post-commit hook failed"
+                        )
 
     def _purge_expired(self, conn: sqlite3.Connection, now: float) -> None:
         expired = conn.execute(
@@ -314,6 +418,7 @@ class LeaseStore:
             created_at=row["created_at"],
             updated_at=row["updated_at"],
             expires_at=row["expires_at"],
+            boot_version_id=row["boot_version_id"],
         )
 
     def _active_for_client(
@@ -367,6 +472,7 @@ class LeaseStore:
         client_mac: str | None,
         hostname: str | None,
         xid: int,
+        wants_boot: bool = False,
     ) -> OfferResult:
         """Reserve an address for a DISCOVER, idempotently for retransmissions."""
         with self._transaction() as conn:
@@ -406,12 +512,14 @@ class LeaseStore:
                     detail={
                         "action": "reuse-reservation",
                         "status": existing["status"],
+                        "boot_version_id": existing["boot_version_id"],
                     },
                 )
                 return OfferResult(
                     kind="offer",
                     ip=existing["ip"],
                     reused=True,
+                    boot_version_id=existing["boot_version_id"],
                 )
 
             used = {
@@ -435,10 +543,15 @@ class LeaseStore:
                 )
                 return OfferResult(kind="exhausted", reason="address pool exhausted")
 
+            # Pin the boot version that is active *now*; later publish/switch
+            # operations must not change what this reservation downloads.
+            boot_version_id = (
+                self._current_boot_version(conn) if wants_boot else None
+            )
             conn.execute(
                 "INSERT INTO leases(ip, client_key, status, hostname, client_mac, xid, "
-                "created_at, updated_at, expires_at) "
-                "VALUES (?, ?, 'offered', ?, ?, ?, ?, ?, ?)",
+                "created_at, updated_at, expires_at, boot_version_id) "
+                "VALUES (?, ?, 'offered', ?, ?, ?, ?, ?, ?, ?)",
                 (
                     selected,
                     client_key,
@@ -448,6 +561,7 @@ class LeaseStore:
                     now,
                     now,
                     now + self.settings.offer_ttl,
+                    boot_version_id,
                 ),
             )
             self._log_event(
@@ -458,9 +572,15 @@ class LeaseStore:
                 xid=xid,
                 client_key=client_key,
                 ip=selected,
-                detail={"action": "reserve", "status": "offered"},
+                detail={
+                    "action": "reserve",
+                    "status": "offered",
+                    "boot_version_id": boot_version_id,
+                },
             )
-            return OfferResult(kind="offer", ip=selected)
+            return OfferResult(
+                kind="offer", ip=selected, boot_version_id=boot_version_id
+            )
 
     def request(
         self,
@@ -472,6 +592,7 @@ class LeaseStore:
         requested_ip: ipaddress.IPv4Address | None,
         ciaddr: ipaddress.IPv4Address,
         server_id: ipaddress.IPv4Address | None,
+        wants_boot: bool = False,
     ) -> RequestResult:
         """Bind/renew only a still-valid reservation owned by this client."""
         with self._transaction() as conn:
@@ -532,11 +653,18 @@ class LeaseStore:
                 # Normally purged above; this is defence in depth.
                 reason = "reservation has expired"
             else:
+                # The version pinned at DISCOVER time wins. A device that only
+                # identifies at REQUEST time gets the version active now; once
+                # pinned it never changes for the life of this lease.
+                boot_version_id = row["boot_version_id"]
+                if boot_version_id is None and wants_boot:
+                    boot_version_id = self._current_boot_version(conn)
                 conn.execute(
                     "UPDATE leases SET status = 'bound', client_key = ?, "
                     "client_mac = COALESCE(?, client_mac), "
                     "hostname = COALESCE(?, hostname), "
-                    "updated_at = ?, expires_at = ?, xid = ? WHERE ip = ?",
+                    "updated_at = ?, expires_at = ?, xid = ?, "
+                    "boot_version_id = COALESCE(boot_version_id, ?) WHERE ip = ?",
                     (
                         client_key,
                         client_mac,
@@ -544,6 +672,7 @@ class LeaseStore:
                         now,
                         now + self.settings.lease_time,
                         xid,
+                        boot_version_id,
                         str(target),
                     ),
                 )
@@ -558,9 +687,12 @@ class LeaseStore:
                     detail={
                         "action": "renew" if row["status"] == "bound" else "bind",
                         "lease_time": self.settings.lease_time,
+                        "boot_version_id": boot_version_id,
                     },
                 )
-                return RequestResult(kind="ack", ip=str(target))
+                return RequestResult(
+                    kind="ack", ip=str(target), boot_version_id=boot_version_id
+                )
 
             self._log_event(
                 conn,
@@ -686,6 +818,296 @@ class LeaseStore:
                 detail={"action": "quarantine", "seconds": self.settings.decline_quarantine},
             )
             return SimpleResult(kind="quarantined", ip=str(requested_ip))
+
+    # -- HTTP boot versions ------------------------------------------------
+
+    def _blob_path(self, version_id: str) -> Path:
+        # version_id is a server-generated uuid4 hex; keep the join strict so
+        # no caller-supplied string can ever escape the boot directory.
+        if not version_id or any(c in version_id for c in "/\\\0"):
+            raise ValueError("invalid boot version id")
+        return self.boot_dir / f"{version_id}.bin"
+
+    @staticmethod
+    def _current_boot_version(conn: sqlite3.Connection) -> str | None:
+        row = conn.execute(
+            "SELECT value FROM meta WHERE key = ?", (META_CURRENT_BOOT,)
+        ).fetchone()
+        return row["value"] if row else None
+
+    def _boot_ref_count(self, conn: sqlite3.Connection, version_id: str) -> int:
+        # Only unexpired leases count: expired rows are purged in the next
+        # write transaction and must not block garbage collection.
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM leases "
+            "WHERE boot_version_id = ? AND expires_at > ?",
+            (version_id, self._clock()),
+        ).fetchone()
+        return int(row["n"])
+
+    def publish_boot_version(self, filename: str, payload: bytes) -> dict:
+        """Durably store a new boot-file version.
+
+        The blob is fully written and fsynced (via an atomic rename) *before*
+        the metadata transaction opens, and the metadata commit precedes any
+        use of the version. On any failure the partial file is removed and the
+        previously active version stays current — a publish never replaces the
+        active version with something half-written.
+        """
+        if not filename:
+            raise ValueError("filename is required")
+        if len(payload) < 1:
+            raise ValueError("boot file must not be empty")
+        if len(payload) > self.settings.boot_max_bytes:
+            raise ValueError(
+                f"boot file is {len(payload)} bytes, "
+                f"limit is {self.settings.boot_max_bytes}"
+            )
+        safe_name = Path(filename).name or "bootfile"
+        version_id = uuid.uuid4().hex
+        final_path = self._blob_path(version_id)
+        tmp_path = final_path.with_suffix(".part")
+        try:
+            with open(tmp_path, "wb") as handle:
+                handle.write(payload)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(tmp_path, final_path)
+        except BaseException:
+            self._silent_unlink(tmp_path)
+            self._silent_unlink(final_path)
+            raise
+
+        digest = hashlib.sha256(payload).hexdigest()
+        now = self._clock()
+        try:
+            with self._boot_transaction() as conn:
+                conn.execute(
+                    "INSERT INTO boot_versions"
+                    "(version_id, filename, size, sha256, created_at) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (version_id, safe_name, len(payload), digest, now),
+                )
+                self._log_event(
+                    conn,
+                    now=now,
+                    category="boot",
+                    message_type=None,
+                    xid=None,
+                    client_key=None,
+                    ip=None,
+                    detail={
+                        "action": "publish",
+                        "version_id": version_id,
+                        "filename": safe_name,
+                        "size": len(payload),
+                        "sha256": digest,
+                    },
+                )
+        except BaseException:
+            # Metadata never became visible: drop the orphaned blob.
+            self._silent_unlink(final_path)
+            raise
+        return self.get_boot_version(version_id)  # type: ignore[return-value]
+
+    def activate_boot_version(self, version_id: str) -> dict:
+        """Switch the current version. Only brand-new reservations are affected."""
+        now = self._clock()
+        with self._boot_transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM boot_versions WHERE version_id = ?", (version_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(version_id)
+            previous = self._current_boot_version(conn)
+            conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (META_CURRENT_BOOT, version_id),
+            )
+            self._log_event(
+                conn,
+                now=now,
+                category="boot",
+                message_type=None,
+                xid=None,
+                client_key=None,
+                ip=None,
+                detail={
+                    "action": "activate",
+                    "version_id": version_id,
+                    "previous_version_id": previous,
+                },
+            )
+        return self.get_boot_version(version_id)  # type: ignore[return-value]
+
+    def delete_boot_version(self, version_id: str) -> dict:
+        """Two-phase delete: refuse while referenced; unlink only post-commit."""
+        now = self._clock()
+        with self._boot_transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM boot_versions WHERE version_id = ?", (version_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(version_id)
+            if self._current_boot_version(conn) == version_id:
+                raise ValueError("cannot delete the currently active boot version")
+            refs = self._boot_ref_count(conn, version_id)
+            if refs:
+                raise ReferencedBootVersion(version_id, refs)
+            conn.execute(
+                "DELETE FROM boot_versions WHERE version_id = ?", (version_id,)
+            )
+            conn.execute(
+                "INSERT OR IGNORE INTO boot_gc(version_id, filename, enqueued_at) "
+                "VALUES (?, ?, ?)",
+                (version_id, row["filename"], now),
+            )
+            self._log_event(
+                conn,
+                now=now,
+                category="boot",
+                message_type=None,
+                xid=None,
+                client_key=None,
+                ip=None,
+                detail={"action": "delete-request", "version_id": version_id},
+            )
+        return {"version_id": version_id, "deleted": True}
+
+    def get_boot_version(self, version_id: str) -> dict | None:
+        with self._lock:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT * FROM boot_versions WHERE version_id = ?", (version_id,)
+                ).fetchone()
+                current = self._current_boot_version(conn)
+            finally:
+                conn.close()
+        if row is None:
+            return None
+        return self._boot_row_dict(row, current)
+
+    def list_boot_versions(self) -> dict:
+        now = self._clock()
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT * FROM boot_versions ORDER BY created_at DESC"
+                ).fetchall()
+                current = self._current_boot_version(conn)
+                ref_rows = conn.execute(
+                    "SELECT boot_version_id, COUNT(*) AS n FROM leases "
+                    "WHERE boot_version_id IS NOT NULL AND expires_at > ? "
+                    "GROUP BY boot_version_id",
+                    (now,),
+                ).fetchall()
+                gc_rows = conn.execute(
+                    "SELECT version_id FROM boot_gc"
+                ).fetchall()
+            finally:
+                conn.close()
+        refs = {row["boot_version_id"]: row["n"] for row in ref_rows}
+        pending_gc = {row["version_id"] for row in gc_rows}
+        versions = []
+        for row in rows:
+            item = self._boot_row_dict(row, current)
+            item["active_leases"] = refs.get(row["version_id"], 0)
+            item["pending_gc"] = row["version_id"] in pending_gc
+            versions.append(item)
+        return {"current_version_id": current, "versions": versions}
+
+    def _boot_row_dict(
+        self, row: sqlite3.Row, current_version_id: str | None
+    ) -> dict:
+        return {
+            "version_id": row["version_id"],
+            "filename": row["filename"],
+            "size": row["size"],
+            "sha256": row["sha256"],
+            "created_at": iso(row["created_at"]),
+            "is_current": row["version_id"] == current_version_id,
+            "url": self.settings.boot_url(row["version_id"]),
+        }
+
+    def sweep_boot_gc(self) -> int:
+        """Unlink blobs whose tombstones are committed and whose refs are gone.
+
+        Runs outside any lease transaction (registered as a post-commit hook):
+        a failed unlink leaves both the tombstone and the file in place for the
+        next sweep instead of unlinking a blob a rolled-back lease might still
+        reference.
+        """
+        removed = 0
+        with self._lock:
+            conn = self._connect()
+            try:
+                rows = conn.execute("SELECT * FROM boot_gc").fetchall()
+                for row in rows:
+                    version_id = row["version_id"]
+                    if self._boot_ref_count(conn, version_id) > 0:
+                        continue
+                    path = self._blob_path(version_id)
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError:
+                        logging.getLogger("dhcp.store").exception(
+                            "could not remove boot blob %s", path
+                        )
+                        continue
+                    conn.execute(
+                        "DELETE FROM boot_gc WHERE version_id = ?", (version_id,)
+                    )
+                    removed += 1
+            finally:
+                conn.close()
+        return removed
+
+    def _reconcile_boot_blobs(self) -> None:
+        """Startup repair for crashes between file write and metadata commit."""
+        with self._lock:
+            # Staging files can never be referenced: always safe to remove.
+            for stale in self.boot_dir.glob("*.part"):
+                self._silent_unlink(stale)
+            conn = self._connect()
+            try:
+                known = {
+                    row["version_id"]
+                    for row in conn.execute(
+                        "SELECT version_id FROM boot_versions"
+                    ).fetchall()
+                }
+                known.update(
+                    row["version_id"]
+                    for row in conn.execute("SELECT version_id FROM boot_gc").fetchall()
+                )
+                for path in self.boot_dir.glob("*.bin"):
+                    version_id = path.name[: -len(".bin")]
+                    if version_id in known:
+                        continue
+                    # Orphan from a failed publish before metadata commit.
+                    self._silent_unlink(path)
+                # A tombstone whose blob already vanished just clears itself.
+                for row in conn.execute("SELECT version_id FROM boot_gc").fetchall():
+                    if not self._blob_path(row["version_id"]).exists():
+                        conn.execute(
+                            "DELETE FROM boot_gc WHERE version_id = ?",
+                            (row["version_id"],),
+                        )
+            finally:
+                conn.close()
+        # A crash between the delete-commit and the post-commit unlink leaves a
+        # tombstone plus an unreferenced blob; finish that sweep on startup.
+        self.sweep_boot_gc()
+
+    @staticmethod
+    def _silent_unlink(path: Path) -> None:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     # -- observation -------------------------------------------------------
 

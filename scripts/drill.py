@@ -18,6 +18,7 @@ Options via environment or flags: --host, --port, --api.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import ipaddress
 import json
 import os
@@ -59,6 +60,13 @@ def build(mac: str, xid: int, msg_type: int, opts: dict[int, bytes],
     return header + MAGIC + options_block({53: bytes((msg_type,)), **opts})
 
 
+def build_http(mac: str, xid: int, msg_type: int, opts: dict[int, bytes] | None = None,
+               ciaddr: str = "0.0.0.0") -> bytes:
+    """Like build() but tagged with the HTTPClient user class (option 77)."""
+    merged = {77: b"HTTPClient", **(opts or {})}
+    return build(mac, xid, msg_type, merged, ciaddr=ciaddr)
+
+
 def parse(data: bytes) -> dict:
     if len(data) < 240 or data[236:240] != MAGIC:
         raise ValueError(f"not a DHCP packet ({len(data)} bytes)")
@@ -95,7 +103,7 @@ def parse(data: bytes) -> dict:
             ]
         elif code in (51, 58, 59) and len(raw) == 4:
             result["options"][code] = struct.unpack("!I", raw)[0]
-        elif code in (12, 56):
+        elif code in (12, 56, 60, 67, 77):
             result["options"][code] = raw.decode("utf-8", "replace")
         elif code == 53 and len(raw) == 1:
             result["options"][code] = raw[0]
@@ -156,6 +164,70 @@ class Lab:
     def get(self, path: str) -> dict:
         with urllib.request.urlopen(self.api + path, timeout=5) as response:
             return json.loads(response.read())
+
+    def get_raw(self, path: str) -> tuple[bytes, dict]:
+        with urllib.request.urlopen(self.api + path, timeout=10) as response:
+            return response.read(), dict(response.headers)
+
+    def post_json(self, path: str, body: dict | None = None) -> dict:
+        request = urllib.request.Request(
+            self.api + path,
+            data=json.dumps(body or {}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return json.loads(response.read())
+
+    def upload_boot(self, filename: str, payload: bytes, *, activate: bool) -> dict:
+        boundary = "----drillboundary" + uuid.uuid4().hex
+        lines = []
+        for name, value in (("filename", filename), ("activate", str(activate).lower())):
+            lines.append(f"--{boundary}\r\n".encode())
+            lines.append(
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+            )
+            lines.append(value.encode() + b"\r\n")
+        lines.append(f"--{boundary}\r\n".encode())
+        lines.append(
+            f'Content-Disposition: form-data; name="payload"; filename="{filename}"\r\n'.encode()
+        )
+        lines.append(b"Content-Type: application/octet-stream\r\n\r\n")
+        lines.append(payload + b"\r\n")
+        lines.append(f"--{boundary}--\r\n".encode())
+        body = b"".join(lines)
+        request = urllib.request.Request(
+            self.api + "/api/boot/versions",
+            data=body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=15) as response:
+            return json.loads(response.read())
+
+    def delete_boot(self, version_id: str) -> tuple[int, dict]:
+        request = urllib.request.Request(
+            self.api + f"/api/boot/versions/{version_id}", method="DELETE"
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                return response.status, json.loads(response.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8", "replace"))
+
+    def discover_http(self, mac: str, xid: int | None = None) -> dict | None:
+        xid = xid or uuid.uuid4().int & 0xFFFFFFFF
+        return self.send(build_http(mac, xid, DISCOVER, {
+            61: b"\x01" + bytes.fromhex(mac.replace(":", ""))}))
+
+    def request_http(self, mac: str, ip: str, *, server_id: str) -> dict | None:
+        opts = {
+            61: b"\x01" + bytes.fromhex(mac.replace(":", "")),
+            50: ipaddress.IPv4Address(ip).packed,
+            54: ipaddress.IPv4Address(server_id).packed,
+        }
+        xid = uuid.uuid4().int & 0xFFFFFFFF
+        return self.send(build_http(mac, xid, REQUEST, opts))
 
     def state(self) -> dict:
         return self.get("/api/state")
@@ -414,6 +486,97 @@ def scenario_commit_failure(lab: Lab) -> None:
     lab.release(mac, ip, server_id)
 
 
+def scenario_boot(lab: Lab) -> None:
+    print("== HTTP 启动文件：发布 / 换版 / 下载 / GC / 失败 ==")
+    lab.wait_health()
+    mac = "02:00:00:00:b0:07"
+    content_v1 = b"DRILL BOOT IMAGE v1\n" + bytes(range(256))
+    content_v2 = b"DRILL BOOT IMAGE v2 - immutable bytes\n" + bytes(range(255, -1, -1))
+
+    v1 = lab.upload_boot("drill-v1.img", content_v1, activate=True)
+    check(v1.get("is_current") is True, "v1 已发布并成为现行版")
+    check(
+        hashlib.sha256(content_v1).hexdigest() == v1["sha256"],
+        "服务端记录的 SHA-256 与本地一致",
+    )
+
+    body_v1, headers_v1 = lab.get_raw(v1["url"].replace(lab.api, ""))
+    check(body_v1 == content_v1, "通过版本 URL 下载到的字节与 v1 原文件完全一致")
+    etag = {k.lower(): v for k, v in headers_v1.items()}.get("etag", "")
+    check(etag.strip('"') == v1["sha256"],
+          "响应 ETag 携带版本 SHA-256")
+
+    # An HTTPClient DISCOVER/ACK must carry option 67 with the v1 URL.
+    offer = lab.discover_http(mac)
+    check(offer is not None and offer["type"] == OFFER, "HTTPClient 设备收到 OFFER")
+    ip = offer["yiaddr"]
+    boot_url_offer = offer["options"].get(67)
+    check(boot_url_offer == v1["url"], f"OFFER 选项 67 = {boot_url_offer}")
+    ack = lab.request_http(mac, ip, server_id=lab.server_id())
+    check(ack is not None and ack["type"] == ACK, "HTTPClient 设备收到 ACK")
+    check(ack["options"].get(67) == v1["url"], "ACK 选项 67 沿用钉住的 v1 URL")
+
+    # Publish and switch to v2; the outstanding lease must keep v1.
+    v2 = lab.upload_boot("drill-v2.img", content_v2, activate=True)
+    check(lab.state()["boot"]["current_version_id"] == v2["version_id"],
+          "现行版已切换为 v2")
+    check(lab.get_raw(v1["url"].replace(lab.api, ""))[0] == content_v1,
+          "换版后 v1 URL 仍返回 v1 原始字节")
+    ack_again = lab.request_http(mac, ip, server_id=lab.server_id())
+    check(ack_again["options"].get(67) == v1["url"],
+          "已存在的租约换版后仍拿到 v1 URL（钉住）")
+
+    other_mac = "02:00:00:00:b0:08"
+    offer_new = lab.discover_http(other_mac)
+    check(offer_new["options"].get(67) == v2["url"],
+          "新预留拿到现行版 v2 的 URL")
+    check(lab.get_raw(v2["url"].replace(lab.api, ""))[0] == content_v2,
+          "v2 URL 下载字节与 v2 原文件一致")
+
+    # v1 is still referenced: delete must be refused with 409.
+    status, detail = lab.delete_boot(v1["version_id"])
+    check(status == 409, f"v1 仍被租约引用，删除被拒绝（HTTP {status}）")
+    check(lab.get_raw(v1["url"].replace(lab.api, ""))[0] == content_v1,
+          "被拒绝删除后 v1 仍可下载")
+
+    # Release both leases; deletion then succeeds and the blob disappears.
+    lab.release(mac, ip, lab.server_id())
+    new_ip = offer_new["yiaddr"]
+    lab.release(other_mac, new_ip, lab.server_id())
+    check(wait_until(lambda: lab.state()["stats"]["used"] == 0, 8),
+          "两台设备释放后地址池清空")
+    status, _detail = lab.delete_boot(v1["version_id"])
+    check(status == 200, "无引用后 v1 删除成功，旧版 blob 被清扫")
+    try:
+        lab.get(v1["url"].replace(lab.api, ""))
+        fail("v1 URL 已不可访问")
+    except urllib.error.HTTPError as exc:
+        check(exc.code == 404, "v1 URL 返回 404")
+
+    # Publish-failure injection: old version stays current and reachable.
+    state = lab.state()
+    if not state["config"].get("failure_injection"):
+        print("  服务未开启 DHCP_ALLOW_FAILURE_INJECTION=1，跳过发布失败演练。")
+    else:
+        _post(lab, "/api/drill/inject-boot-publish-failure?count=1")
+        try:
+            lab.upload_boot("drill-v3.img", b"should-not-land", activate=True)
+            fail("注入发布失败后上传竟然成功")
+        except urllib.error.HTTPError as exc:
+            check(exc.code == 500, f"发布失败返回 500（实际 {exc.code}），沿用旧版")
+        boot = lab.state()["boot"]
+        check(boot["current_version_id"] == v2["version_id"],
+              "发布失败后现行版仍是 v2")
+        check(lab.get_raw(v2["url"].replace(lab.api, ""))[0] == content_v2,
+              "发布失败后 v2 字节仍可完整下载")
+        v3 = lab.upload_boot("drill-v3.img", b"DRILL BOOT IMAGE v3\n", activate=True)
+        check(v3["is_current"], "故障解除后重新发布 v3 成功并切换")
+        # Clean up v2/v3 so the lab volume stays tidy.
+        for version in (v2, v3):
+            lab.delete_boot(version["version_id"])
+        print("  演练产生的版本已清理")
+
+
 def scenario_simulate(lab: Lab) -> None:
     print("== 网页模拟接口发真实报文 ==")
     lab.wait_health()
@@ -449,6 +612,7 @@ def main() -> None:
     race.add_argument("--clients", type=int, default=12)
     sub.add_parser("expire")
     sub.add_parser("simulate")
+    sub.add_parser("boot")
     sub.add_parser("restart-before")
     sub.add_parser("restart-after")
     sub.add_parser("commit-failure")
@@ -463,6 +627,8 @@ def main() -> None:
         scenario_expire(lab)
     elif args.scenario == "simulate":
         scenario_simulate(lab)
+    elif args.scenario == "boot":
+        scenario_boot(lab)
     elif args.scenario == "restart-before":
         scenario_restart_before(lab, args.state)
     elif args.scenario == "restart-after":

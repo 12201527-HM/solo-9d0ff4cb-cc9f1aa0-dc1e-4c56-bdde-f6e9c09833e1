@@ -21,6 +21,13 @@ services:
       DHCP_UDP_PORT: "6767"
       DHCP_UDP_HOST: "0.0.0.0"
       DHCP_DB_PATH: "/data/dhcp.sqlite3"
+      # HTTP boot files live in the same durable volume (default boot dir is
+      # <db dir>/boot), so published versions survive container restarts.
+      # Base URL handed out in DHCP option 67. On a real isolated lab network,
+      # point this at an address devices can reach (e.g. http://192.0.2.2:8080);
+      # loopback keeps host-side browser drills working out of the box.
+      DHCP_BOOT_BASE_URL: "http://127.0.0.1:8080"
+      DHCP_BOOT_MAX_BYTES: "8388608"
       # The web console sends its real test datagrams back to the listener.
       DHCP_SIM_TARGET_HOST: "127.0.0.1"
       DHCP_SIM_TARGET_PORT: "6767"

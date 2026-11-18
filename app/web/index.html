@@ -22,6 +22,42 @@
     <div id="config" class="config"></div>
   </section>
 
+  <section class="card" id="boot-card">
+    <h2>HTTP 启动文件发布</h2>
+    <p class="hint">
+      上传的每个文件生成一个不可变版本；切换现行版只影响之后新建立的预留与租约，
+      已经发出的 URL 在对应预留/租约有效期内始终返回原始字节。带 HTTPClient 标识的设备
+      会在 OFFER/ACK 的选项 67 中收到现行版 URL。
+    </p>
+    <form id="boot-upload-form">
+      <div class="grid">
+        <label>启动文件
+          <input type="file" name="payload" id="boot-file" required>
+        </label>
+        <label>文件名（留空用上传文件名）
+          <input name="filename" id="boot-filename" placeholder="pxelinux.efi">
+        </label>
+        <label class="check">
+          <input type="checkbox" name="activate" id="boot-activate" checked>
+          上传后立即切换为现行版
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit">上传发布</button>
+        <span id="boot-upload-status" class="status"></span>
+      </div>
+    </form>
+    <div id="boot-current" class="boot-current"></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>版本</th><th>文件名</th><th>大小</th><th>SHA-256</th><th>引用</th><th>上传时间</th><th>操作</th></tr>
+        </thead>
+        <tbody id="boot-versions"></tbody>
+      </table>
+    </div>
+  </section>
+
   <section class="card">
     <h2>发送 DHCP 报文</h2>
     <form id="sim-form">
@@ -55,6 +91,10 @@
           <input type="checkbox" name="use_client_id" id="use_client_id" checked>
           携带 Client Identifier（type 1 + MAC）
         </label>
+        <label class="check">
+          <input type="checkbox" name="http_client" id="http_client">
+          HTTPClient 无盘设备（选项 77，OFFER/ACK 选项 67 带启动 URL）
+        </label>
         <label>目标
           <select name="target" id="target">
             <option value="loopback">本服务 UDP 端口</option>
@@ -83,11 +123,12 @@
 
   <section class="card">
     <h2>当前预留与租约 <span id="lease-count" class="badge"></span></h2>
-    <p class="hint">OFFER 有效期内的地址会占用池资源，其他设备无法领取；RELEASE 或过期后回收。</p>
+    <p class="hint">OFFER 有效期内的地址会占用池资源，其他设备无法领取；RELEASE 或过期后回收。
+      “启动版本”列显示该预留/租约钉住的启动文件版本，换版不影响已存在的预留。</p>
     <div class="table-wrap">
       <table>
         <thead>
-          <tr><th>地址</th><th>状态</th><th>客户端</th><th>MAC</th><th>主机名</th><th>剩余</th><th>更新时间</th></tr>
+          <tr><th>地址</th><th>状态</th><th>客户端</th><th>MAC</th><th>主机名</th><th>启动版本</th><th>剩余</th><th>更新时间</th></tr>
         </thead>
         <tbody id="leases"></tbody>
       </table>

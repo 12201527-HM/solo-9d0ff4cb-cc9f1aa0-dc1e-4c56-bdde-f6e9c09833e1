@@ -6,6 +6,7 @@ import ipaddress
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import urlparse
 
 
 def _env(name: str, default: str) -> str:
@@ -65,6 +66,11 @@ class Settings:
     # that makes the next lease commit fail, to demonstrate the no-ACK rule.
     allow_failure_injection: bool = False
     static_dir: Path = field(default_factory=lambda: Path(__file__).resolve().parent / "web")
+    # HTTP boot-file publishing (option 67 for HTTPClient-classified devices).
+    # Empty string means "derive from the database directory".
+    boot_dir: str = ""
+    boot_base_url: str = "http://127.0.0.1:8080"
+    boot_max_bytes: int = 8 * 1024 * 1024
 
     def __post_init__(self) -> None:
         network = ipaddress.IPv4Network(
@@ -94,6 +100,29 @@ class Settings:
             raise ValueError("UDP ports must be in 0..65535")
         if self.sim_timeout <= 0:
             raise ValueError("DHCP_SIM_TIMEOUT must be > 0")
+        if self.boot_max_bytes < 1:
+            raise ValueError("DHCP_BOOT_MAX_BYTES must be >= 1")
+        parsed = urlparse(self.boot_base_url)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError(
+                "DHCP_BOOT_BASE_URL must be an absolute http(s) URL, "
+                f"got {self.boot_base_url!r}"
+            )
+
+    @property
+    def boot_directory(self) -> Path:
+        """Directory holding immutable boot-file blobs (defaults beside the DB)."""
+        if self.boot_dir:
+            return Path(self.boot_dir)
+        return Path(self.db_path).resolve().parent / "boot"
+
+    def boot_url(self, version_id: str) -> str:
+        """Stable download URL embedded in DHCP option 67.
+
+        The path is content-immutable: a version id always serves the exact
+        bytes that were published under it.
+        """
+        return self.boot_base_url.rstrip("/") + "/boot/v/" + version_id
 
     def pool_ips(self) -> tuple[ipaddress.IPv4Address, ...]:
         return tuple(
@@ -149,4 +178,9 @@ class Settings:
             ).lower()
             in ("1", "true", "yes", "on"),
             static_dir=static_dir,
+            boot_dir=_env("DHCP_BOOT_DIR", ""),
+            boot_base_url=_env(
+                "DHCP_BOOT_BASE_URL", "http://127.0.0.1:8080"
+            ),
+            boot_max_bytes=_env_int("DHCP_BOOT_MAX_BYTES", 8 * 1024 * 1024),
         )

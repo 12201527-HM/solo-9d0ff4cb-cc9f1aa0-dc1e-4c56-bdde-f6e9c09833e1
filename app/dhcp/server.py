@@ -67,6 +67,23 @@ class DhcpService:
             **kwargs,
         )
 
+    def _boot_url(self, version_id: str | None) -> str | None:
+        """Option 67 value for a pinned boot version, or None when not bootable.
+
+        If no boot version has been published yet, HTTPClient devices simply
+        get no option 67 rather than a URL that cannot serve any bytes.
+        """
+        if not version_id:
+            return None
+        url = self.settings.boot_url(version_id)
+        if len(url.encode("utf-8")) > 255:
+            log.error(
+                "boot URL %s exceeds the 255-byte option 67 limit; omitting it",
+                url,
+            )
+            return None
+        return url
+
     def handle(self, request: DhcpPacket) -> HandlerOutcome:
         if request.op != BOOTREQUEST:
             return HandlerOutcome(None, "ignored", reason="not a BOOTREQUEST")
@@ -107,12 +124,14 @@ class DhcpService:
     # -- message handlers -------------------------------------------------
 
     def _discover(self, request: DhcpPacket, client_key: str) -> HandlerOutcome:
+        wants_boot = request.wants_http_boot
         try:
             result = self.store.offer(
                 client_key=client_key,
                 client_mac=request.mac,
                 hostname=request.hostname,
                 xid=request.xid,
+                wants_boot=wants_boot,
             )
         except Exception as exc:  # disk/commit error: silence beats double-lease
             log.exception("offer transaction failed; refusing to OFFER")
@@ -129,6 +148,7 @@ class DhcpService:
             message_type=DHCPOFFER,
             yiaddr=ipaddress.IPv4Address(result.ip),
             lease_time=self.settings.lease_time,
+            bootfile_url=self._boot_url(result.boot_version_id),
         )
         return HandlerOutcome(
             reply,
@@ -141,6 +161,7 @@ class DhcpService:
     def _request(self, request: DhcpPacket, client_key: str) -> HandlerOutcome:
         requested = request.option_ip(OPTION_REQUESTED_IP)
         server_id = request.option_ip(OPTION_SERVER_ID)
+        wants_boot = request.wants_http_boot
         try:
             result = self.store.request(
                 client_key=client_key,
@@ -150,6 +171,7 @@ class DhcpService:
                 requested_ip=requested,
                 ciaddr=request.ciaddr,
                 server_id=server_id,
+                wants_boot=wants_boot,
             )
         except Exception as exc:
             log.exception("request transaction failed; refusing to ACK/NAK")
@@ -164,6 +186,7 @@ class DhcpService:
                 message_type=DHCPACK,
                 yiaddr=ipaddress.IPv4Address(result.ip),
                 lease_time=self.settings.lease_time,
+                bootfile_url=self._boot_url(result.boot_version_id),
             )
             return HandlerOutcome(
                 reply, "ack", ip=result.ip, client_key=client_key, reply_type=DHCPACK

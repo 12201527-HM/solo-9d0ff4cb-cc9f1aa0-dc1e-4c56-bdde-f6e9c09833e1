@@ -175,6 +175,14 @@ td.detail { white-space: normal; max-width: 360px; color: var(--muted); }
 .tag.bound { color: var(--ok); border-color: #24512f; }
 .tag.declined { color: var(--bad); border-color: #5a2626; }
 
+.boot-current { margin: 12px 0; padding: 10px 12px; border: 1px solid #24512f; border-radius: 8px; background: #0f1d13; font-size: 12px; }
+.boot-current a, .boot-actions a { color: var(--accent); text-decoration: none; }
+.boot-current a:hover, .boot-actions a:hover { text-decoration: underline; }
+.boot-current-row { background: rgba(76, 194, 255, 0.06); }
+.boot-actions { white-space: nowrap; }
+code .sha, td code { font-size: 11px; }
+#boot-card input[type="file"] { padding: 6px 8px; }
+
 .empty { color: var(--muted); font-style: italic; }
 
 footer {
